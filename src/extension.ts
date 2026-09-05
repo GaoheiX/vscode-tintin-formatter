@@ -50,14 +50,17 @@ function processInstruction(text: string, indent: number): string {
   let i = 0;
   while (i < text.length) {
     if (text[i] === '{') {
-      // Ellenőrizzük, hogy a '{' előtt van-e egy @jel és szöveg (szóközök nélkül)
+      // Ellenőrizzük, hogy a '{' előtt van-e egy @jel és szöveg (szóközök nélkül),
+      // vagy közvetlenül egy TinTin++ szigil ($, %, & vagy *): a ${...}, %{...},
+      // &{...} és *{...} változó-hivatkozások, nem kódblokkok - ezekbe nem szabad
+      // sortörést formázni, mert a változónév érvénytelenné válik (pl. ${${faj}_hp})
       let j = i - 1;
       let prefix = "";
       while (j >= 0 && /\S/.test(text[j])) {
         prefix = text[j] + prefix;
         j--;
       }
-      if (/@\w+$/.test(prefix)) {
+      if (/@\w+$/.test(prefix) || /[$%&*]$/.test(prefix)) {
         let ext = extractBlock(text, i);
         if (ext) {
           // Védett blokk: speciális jelzőkkel kerüljön a formázásból
