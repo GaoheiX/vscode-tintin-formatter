@@ -149,14 +149,37 @@ function compactBracesContent(text: string): string {
 function formatCommands(input: string): string {
   let output = "";
   let lastIndex = 0;
-  const commandRegex = /(#(?:action|macro|function|alias|config|event|if|while|ticker|substitute))\s*(?:\{([^}]*)\}|([^\s\{]+))\s*/gi;
+  const commandRegex = /(#(?:action|macro|function|alias|config|event|if|while|ticker|substitute))(?=[\s{])\s*/gi;
   let match: RegExpExecArray | null;
   while ((match = commandRegex.exec(input)) !== null) {
     output += uppercaseHashFirstWord(input.substring(lastIndex, match.index));
     let keyword = match[1].toUpperCase();
-    let firstBlockContent = (typeof match[2] !== "undefined") ? match[2] : match[3];
+    // Az elso blokkot zarojel-szamlalassal olvassuk be, hogy az egymasba agyazott
+    // kapcsos zarojelek (pl. {^{medve|pok}}) ne csonkuljanak meg
+    let firstArgStart = commandRegex.lastIndex;
+    let firstBlockContent: string;
+    let firstArgEnd: number;
+    if (input[firstArgStart] === '{') {
+      let firstExt = extractBlock(input, firstArgStart);
+      if (!firstExt) {
+        output += uppercaseHashFirstWord(input.substring(match.index));
+        lastIndex = input.length;
+        break;
+      }
+      firstBlockContent = firstExt.block;
+      firstArgEnd = firstExt.end + 1;
+    } else {
+      let wordMatch = /^[^\s\{]+/.exec(input.substring(firstArgStart));
+      if (!wordMatch) {
+        output += uppercaseHashFirstWord(input.substring(match.index));
+        lastIndex = input.length;
+        break;
+      }
+      firstBlockContent = wordMatch[0];
+      firstArgEnd = firstArgStart + wordMatch[0].length;
+    }
     let formattedFirst = "{" + firstBlockContent + "}";
-    let secondBlockStart = input.indexOf('{', commandRegex.lastIndex);
+    let secondBlockStart = input.indexOf('{', firstArgEnd);
     if (secondBlockStart === -1) {
       output += uppercaseHashFirstWord(input.substring(match.index));
       lastIndex = input.length;
