@@ -1,8 +1,56 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.deactivate = exports.activate = void 0;
+exports.deactivate = exports.activate = exports.formatTinCode = void 0;
 const vscode = require("vscode");
-/* --- A formázó függvények --- */
+// Mely argumentumpozíciók (0-tól, a parancsszó utáni) tartalmaznak PARANCSOKAT.
+const COMMAND_BLOCK_ARGS = {
+    action: [1],
+    alias: [1],
+    all: [0],
+    button: [1],
+    case: [1],
+    default: [0],
+    delay: [1],
+    else: [0],
+    elseif: [1],
+    event: [1],
+    foreach: [2],
+    function: [1],
+    if: [1, 2],
+    loop: [3],
+    macro: [1],
+    parse: [2],
+    regexp: [2, 3],
+    switch: [1],
+    ticker: [1],
+    while: [1]
+};
+// Ismert TinTin++ parancsok, amelyeknek minden argumentuma ADAT (szó szerint marad).
+const DATA_COMMANDS = [
+    'bell', 'break', 'buffer', 'cat', 'chat', 'class', 'commands', 'config', 'continue', 'cr',
+    'cursor', 'daemon', 'debug', 'dictionary', 'draw', 'echo', 'edit', 'end', 'format', 'gag',
+    'grep', 'help', 'highlight', 'history', 'ignore', 'info', 'kill', 'list', 'local', 'log',
+    'map', 'math', 'message', 'mouse', 'nop', 'path', 'pathdir', 'port', 'prompt', 'read',
+    'replace', 'return', 'run', 'scan', 'screen', 'script', 'send', 'session', 'showme', 'snoop',
+    'split', 'ssl', 'substitute', 'system', 'tab', 'textin', 'unaction', 'unalias', 'unbutton',
+    'undelay', 'unevent', 'unfunction', 'ungag', 'unhighlight', 'unmacro', 'unpathdir',
+    'unprompt', 'unsubstitute', 'unticker', 'unvariable', 'variable', 'write', 'zap'
+];
+// A #LINE alparancsai: melyik argumentum a parancsblokk (a #LINE utáni opciószó után számolva)
+const LINE_DATA_OPTIONS = ['log', 'logverbatim'];
+const LINE_SECOND_COMMAND_OPTIONS = ['capture', 'logmode', 'multishot', 'substitute'];
+function allKnownCommands() {
+    const names = [];
+    for (const k in COMMAND_BLOCK_ARGS) {
+        names.push(k);
+    }
+    for (const d of DATA_COMMANDS) {
+        names.push(d);
+    }
+    names.push('line');
+    return names;
+}
+const KNOWN_COMMANDS = allKnownCommands();
 function extractBlock(str, start) {
     if (str[start] !== '{')
         return null;
@@ -22,199 +70,236 @@ function extractBlock(str, start) {
     }
     return null;
 }
+// Felső szintű (kapcsos zárójelen kívüli) pontosvesszők mentén darabol.
+// Az üres darabokat is megtartja (a ;; üres parancsot jelent a TinTin-ben).
 function splitTopLevel(str, delimiter) {
-    let result = [];
+    const result = [];
     let current = "";
     let level = 0;
     for (let i = 0; i < str.length; i++) {
-        let char = str[i];
+        const char = str[i];
         if (char === '{') {
             level++;
             current += char;
         }
         else if (char === '}') {
-            level--;
+            if (level > 0)
+                level--;
             current += char;
         }
         else if (char === delimiter && level === 0) {
-            result.push({ text: current, hasSemicolon: true });
+            result.push(current);
             current = "";
         }
         else {
             current += char;
         }
     }
-    if (current.trim() !== "") {
-        result.push({ text: current, hasSemicolon: false });
-    }
+    result.push(current);
     return result;
 }
-function processInstruction(text, indent) {
-    let result = "";
-    let i = 0;
-    while (i < text.length) {
-        if (text[i] === '{') {
-            // Ellenőrizzük, hogy a '{' előtt van-e egy @jel és szöveg (szóközök nélkül),
-            // vagy közvetlenül egy TinTin++ szigil ($, %, & vagy *): a ${...}, %{...},
-            // &{...} és *{...} változó-hivatkozások, nem kódblokkok - ezekbe nem szabad
-            // sortörést formázni, mert a változónév érvénytelenné válik (pl. ${${faj}_hp})
-            let j = i - 1;
-            let prefix = "";
-            while (j >= 0 && /\S/.test(text[j])) {
-                prefix = text[j] + prefix;
-                j--;
-            }
-            if (/@\w+$/.test(prefix) || /[$%&*]$/.test(prefix)) {
-                let ext = extractBlock(text, i);
-                if (ext) {
-                    // Védett blokk: speciális jelzőkkel kerüljön a formázásból
-                    let rawBlock = text.substring(i, ext.end + 1);
-                    result += "__RAW_BLOCK_START__" + rawBlock + "__RAW_BLOCK_END__";
-                    i = ext.end + 1;
-                    continue;
-                }
-            }
-            let ext = extractBlock(text, i);
-            if (ext) {
-                let formatted = formatBlock(ext.block, indent + 1);
-                result += formatted;
-                i = ext.end + 1;
-            }
-            else {
-                result += text[i];
-                i++;
-            }
+// Egy szót olvas be: whitespace-ig tart, a benne lévő kapcsos blokkokat
+// (pl. @word{{%0};1}, ${%1}) egyben átugorja. -1, ha a zárójelezés hibás.
+function scanWord(s, i) {
+    while (i < s.length && !/\s/.test(s[i])) {
+        if (s[i] === '{') {
+            const ext = extractBlock(s, i);
+            if (!ext)
+                return -1;
+            i = ext.end + 1;
         }
         else {
-            result += text[i];
             i++;
         }
     }
-    return result;
+    return i;
 }
+// Egy utasítást tokenekre bont: szavak és {blokk}-ok. null, ha a zárójelezés hibás.
+function tokenize(s) {
+    const tokens = [];
+    let i = 0;
+    while (i < s.length) {
+        if (/\s/.test(s[i])) {
+            i++;
+            continue;
+        }
+        const start = i;
+        if (s[i] === '{') {
+            const ext = extractBlock(s, i);
+            if (!ext)
+                return null;
+            i = ext.end + 1;
+            if (i < s.length && !/\s/.test(s[i]) && s[i] !== '{') {
+                // {blokk}szöveg - nyers szóként kezeljük
+                i = scanWord(s, i);
+                if (i < 0)
+                    return null;
+                tokens.push({ kind: 'word', start: start, end: i, text: s.substring(start, i) });
+            }
+            else {
+                tokens.push({ kind: 'block', start: start, end: i, text: s.substring(start, i), content: ext.block });
+            }
+            continue;
+        }
+        i = scanWord(s, i);
+        if (i < 0)
+            return null;
+        tokens.push({ kind: 'word', start: start, end: i, text: s.substring(start, i) });
+    }
+    return tokens;
+}
+// Parancsnév feloldása: pontos egyezés, vagy legalább 3 betűs EGYÉRTELMŰ rövidítés.
+function resolveCommandName(lower) {
+    if (KNOWN_COMMANDS.indexOf(lower) !== -1)
+        return lower;
+    if (lower.length < 3)
+        return null;
+    const candidates = KNOWN_COMMANDS.filter(name => name.indexOf(lower) === 0);
+    if (candidates.length === 1)
+        return candidates[0];
+    if (candidates.length > 1)
+        return ''; // többértelmű rövidítés: ismert, de adatként kezeljük
+    return null;
+}
+function classifyCommand(tokens) {
+    const word = tokens[0].text;
+    if (word[0] !== '#' || word.length < 2) {
+        // felhasználói alias vagy MUD-parancs: minden argumentum adat
+        return { display: word, commandArgs: [] };
+    }
+    const name = word.substring(1);
+    if (/^\d+$/.test(name)) {
+        // #0 / #1 / #5 ... ismétlésszám: a folytatás parancs
+        return { display: word, commandArgs: [0] };
+    }
+    const lower = name.toLowerCase();
+    if (lower === 'gts') {
+        return { display: word, commandArgs: [0] };
+    }
+    const resolved = resolveCommandName(lower);
+    if (resolved === null) {
+        // ismeretlen #szó: munkamenet-név (#ev {...}) - a folytatás parancs
+        return { display: word, commandArgs: [0] };
+    }
+    const display = '#' + name.toUpperCase();
+    if (resolved === '') {
+        return { display: display, commandArgs: [] };
+    }
+    if (resolved === 'line') {
+        if (tokens.length < 2 || tokens[1].kind !== 'word') {
+            return { display: display, commandArgs: [] };
+        }
+        const option = tokens[1].text.toLowerCase();
+        if (LINE_DATA_OPTIONS.indexOf(option) !== -1)
+            return { display: display, commandArgs: [] };
+        if (LINE_SECOND_COMMAND_OPTIONS.indexOf(option) !== -1)
+            return { display: display, commandArgs: [2] };
+        return { display: display, commandArgs: [1] };
+    }
+    const args = COMMAND_BLOCK_ARGS[resolved];
+    return { display: display, commandArgs: args ? args : [] };
+}
+// Egy utasítás formázása. indent = annak a sornak a behúzási szintje, amelyen az utasítás áll.
+function formatInstruction(text, indent) {
+    const core = text.trim();
+    if (core === '')
+        return '';
+    const tokens = tokenize(core);
+    if (tokens === null || tokens.length === 0 || tokens[0].kind !== 'word') {
+        return core; // hibás zárójelezés vagy szokatlan szerkezet: szó szerint
+    }
+    const spec = classifyCommand(tokens);
+    let out = spec.display;
+    for (let i = 1; i < tokens.length; i++) {
+        const tok = tokens[i];
+        const argIndex = i - 1;
+        const gap = core.substring(tokens[i - 1].end, tok.start);
+        const isCommandArg = spec.commandArgs.indexOf(argIndex) !== -1;
+        if (isCommandArg && tok.kind === 'word') {
+            // Kapcsos zárójel nélküli parancs-argumentum (#1 #GAG {x}, #LINE ignore #SHOW {..}):
+            // az utasítás hátralévő része egy beágyazott utasítás.
+            return out + gap + formatInstruction(core.substring(tok.start), indent);
+        }
+        if (tok.kind === 'block') {
+            out += ' ' + (isCommandArg ? formatBlock(tok.content, indent) : tok.text);
+        }
+        else {
+            out += gap + tok.text;
+        }
+    }
+    return out;
+}
+// Van-e az utasításnak önálló {argumentum} blokkja (nem a szóhoz tapadó @fn{..}/${..} hivatkozás)?
+function hasArgumentBlock(instruction) {
+    const tokens = tokenize(instruction.trim());
+    if (tokens === null)
+        return instruction.indexOf('{') !== -1;
+    for (const tok of tokens) {
+        if (tok.kind === 'block')
+            return true;
+    }
+    return false;
+}
+// Parancsblokk formázása. indent = annak a sornak a szintje, ahol a nyitó kapcsos zárójel áll.
 function formatBlock(content, indent) {
-    let indentSpaces = "  ".repeat(indent);
-    let innerIndent = "  ".repeat(indent + 1);
-    let instructions = splitTopLevel(content, ';').filter(instr => instr.text.trim() !== "");
+    const parts = splitTopLevel(content, ';');
+    while (parts.length > 0 && parts[parts.length - 1].trim() === '') {
+        parts.pop(); // a záró pontosvessző utáni üres darab nem parancs
+    }
+    if (parts.length === 0)
+        return '{' + content.trim() + '}';
+    if (parts.length === 1 && !hasArgumentBlock(parts[0])) {
+        // Egyetlen parancs, amelynek nincs kapcsos argumentuma (a @fn{..} / ${..}
+        // hivatkozás a szó része, nem argumentum): egy sorban marad.
+        return '{' + formatInstruction(parts[0], indent) + '}';
+    }
+    const innerIndent = "  ".repeat(indent + 1);
     let lines = "{\n";
-    instructions.forEach(element => {
-        let candidate = processInstruction(element.text, indent);
-        let semic = candidate.indexOf("\n") !== -1 ? "!" : "";
-        lines += innerIndent + candidate.trim();
-        if (instructions.length !== 1) {
+    for (const part of parts) {
+        lines += innerIndent + formatInstruction(part, indent + 1);
+        if (parts.length > 1) {
             lines += ";";
         }
         lines += "\n";
-    });
-    lines += indentSpaces + "}";
+    }
+    lines += "  ".repeat(indent) + "}";
     return lines;
 }
-function uppercaseHashFirstWord(text) {
-    return text.replace(/#(\S+)/g, (match, word) => {
-        if (/^gts(\W|$)/i.test(word)) {
-            return '#gts' + word.substring(3);
-        }
-        return '#' + word.toUpperCase();
-    });
-}
-function pullBackOpeningBrace(text) {
-    return text.replace(/(\S)\s+(\{)/g, '$1 $2');
-}
-function compactBracesContent(text) {
-    // Ideiglenesen kivesszük a védett blokkokat a formázásból
-    let rawBlockRegex = /__RAW_BLOCK_START__(.*?)__RAW_BLOCK_END__/g;
-    let rawBlocks = [];
-    text = text.replace(rawBlockRegex, (match, p1) => {
-        rawBlocks.push(p1);
-        return `__RAW_BLOCK_PLACEHOLDER__${rawBlocks.length - 1}__`;
-    });
-    let regex = /\{([^{}]*)\}/g;
-    let replaced = text;
-    let changed = true;
-    while (changed) {
-        changed = false;
-        replaced = replaced.replace(regex, (match, content) => {
-            if (content.indexOf(';') !== -1) {
-                return match;
-            }
-            const trimmed = content.trim();
-            if (trimmed !== content) {
-                changed = true;
-            }
-            return '{' + trimmed + '}';
-        });
-    }
-    replaced = replaced.replace(/__RAW_BLOCK_PLACEHOLDER__(\d+)__/g, (match, index) => {
-        return "__RAW_BLOCK_START__" + rawBlocks[Number(index)] + "__RAW_BLOCK_END__";
-    });
-    return replaced;
-}
-function formatCommands(input) {
-    let output = "";
-    let lastIndex = 0;
-    const commandRegex = /(#(?:action|macro|function|alias|config|event|if|while|ticker|substitute))(?=[\s{])\s*/gi;
-    let match;
-    while ((match = commandRegex.exec(input)) !== null) {
-        output += uppercaseHashFirstWord(input.substring(lastIndex, match.index));
-        let keyword = match[1].toUpperCase();
-        // Az elso blokkot zarojel-szamlalassal olvassuk be, hogy az egymasba agyazott
-        // kapcsos zarojelek (pl. {^{medve|pok}}) ne csonkuljanak meg
-        let firstArgStart = commandRegex.lastIndex;
-        let firstBlockContent;
-        let firstArgEnd;
-        if (input[firstArgStart] === '{') {
-            let firstExt = extractBlock(input, firstArgStart);
-            if (!firstExt) {
-                output += uppercaseHashFirstWord(input.substring(match.index));
-                lastIndex = input.length;
-                break;
-            }
-            firstBlockContent = firstExt.block;
-            firstArgEnd = firstExt.end + 1;
-        }
-        else {
-            let wordMatch = /^[^\s\{]+/.exec(input.substring(firstArgStart));
-            if (!wordMatch) {
-                output += uppercaseHashFirstWord(input.substring(match.index));
-                lastIndex = input.length;
-                break;
-            }
-            firstBlockContent = wordMatch[0];
-            firstArgEnd = firstArgStart + wordMatch[0].length;
-        }
-        let formattedFirst = "{" + firstBlockContent + "}";
-        let secondBlockStart = input.indexOf('{', firstArgEnd);
-        if (secondBlockStart === -1) {
-            output += uppercaseHashFirstWord(input.substring(match.index));
-            lastIndex = input.length;
-            break;
-        }
-        let ext = extractBlock(input, secondBlockStart);
-        if (!ext) {
-            output += uppercaseHashFirstWord(input.substring(match.index));
-            lastIndex = input.length;
-            break;
-        }
-        let secondBlockContent = ext.block;
-        let secondBlockEnd = ext.end;
-        commandRegex.lastIndex = secondBlockEnd + 1;
-        lastIndex = secondBlockEnd + 1;
-        let formattedSecond = formatBlock(secondBlockContent, 0);
-        let finalSecond = uppercaseHashFirstWord(pullBackOpeningBrace(compactBracesContent(formattedSecond)))
-            .replace(/__RAW_BLOCK_START__|__RAW_BLOCK_END__/g, "");
-        let formattedCommand = keyword + " " + formattedFirst + " " + finalSecond;
-        output += formattedCommand;
-    }
-    output += uppercaseHashFirstWord(input.substring(lastIndex));
-    return output;
-}
-function fixBraces(text) {
-    return text.replace(/}\s*\{/g, '} {');
+// Egy felső szintű szakasz (sor vagy ;-vel elválasztott parancs) formázása,
+// a körülötte lévő whitespace megtartásával.
+function formatTopSegment(segment) {
+    const m = /^(\s*)([\s\S]*?)(\s*)$/.exec(segment);
+    if (!m)
+        return segment;
+    const lead = m[1], core = m[2], trail = m[3];
+    if (core === '')
+        return segment;
+    return lead + formatInstruction(core, 0) + trail;
 }
 function formatTinCode(input) {
-    let formatted = formatCommands(input);
-    return fixBraces(formatted);
+    const crlf = input.indexOf('\r\n') !== -1;
+    const src = input.replace(/\r\n/g, '\n');
+    let output = "";
+    let depth = 0;
+    let segmentStart = 0;
+    for (let i = 0; i < src.length; i++) {
+        const c = src[i];
+        if (c === '{') {
+            depth++;
+        }
+        else if (c === '}') {
+            if (depth > 0)
+                depth--;
+        }
+        else if (depth === 0 && (c === '\n' || c === ';')) {
+            output += formatTopSegment(src.substring(segmentStart, i)) + c;
+            segmentStart = i + 1;
+        }
+    }
+    output += formatTopSegment(src.substring(segmentStart));
+    return crlf ? output.replace(/\n/g, '\r\n') : output;
 }
+exports.formatTinCode = formatTinCode;
 /* --- VS Code extension kód --- */
 function activate(context) {
     // Dokumentumformázó provider regisztrálása .tin fájlokhoz
